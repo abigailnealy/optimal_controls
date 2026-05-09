@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# colcon build artifacts (do NOT commit these)
+build/
+install/
+log/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# LaTeX build artifacts
+*.aux
+*.log
+*.out
+*.toc
+*.bbl
+*.blg
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# The large LFS binaries (documented in README)
+ros2_ws/src/uvms-simlab/resource/whole_body/ik.so
+ros2_ws/src/uvms-simulator/casadi_lib/libMnext.so
+ros2_ws/src/uvms-simulator/casadi_lib/libmodelbasedEKF_next.so
+
+# Runtime simulator output (generated, not source)
+ros2_ws/recordings/

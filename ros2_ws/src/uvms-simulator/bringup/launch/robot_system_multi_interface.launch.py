@@ -1,0 +1,1152 @@
+# Copyright (C) 2024 Edward Morgan
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or (at your
+# option) any later version.
+# 
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU Affero General Public License for more details.
+# 
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+import glob
+import os
+import re
+import signal
+import subprocess
+import tempfile
+import time
+
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, RegisterEventHandler, ExecuteProcess, OpaqueFunction, GroupAction
+from launch.conditions import IfCondition
+from launch.event_handlers import OnProcessExit, OnProcessStart
+from launch.substitutions import Command, FindExecutable, LaunchConfiguration, PathJoinSubstitution, TextSubstitution
+from launch_ros.actions import Node
+from launch_ros.substitutions import FindPackageShare
+
+import launch.logging
+from bringup.utils.rviz_utils import rviz_file_configure
+from bringup.utils.controller_config import modify_controller_config, parse_controller_list, controller_spawner_nodes
+
+# Create a logger for the launch file
+logger = launch.logging.get_logger('robot_system_multi_interface_launch')
+
+
+def _runtime_file_path(file_name: str) -> str:
+    runtime_dir = os.path.join(tempfile.gettempdir(), "ros2_control_blue_reach_5")
+    os.makedirs(runtime_dir, exist_ok=True)
+    return os.path.join(runtime_dir, file_name)
+
+
+def _resolve_serial_port(serial_port: str, use_manipulator_hardware: bool) -> str:
+    if serial_port.lower() != "auto":
+        return serial_port
+
+    candidate_patterns = (
+        "/dev/serial/by-id/*",
+        "/dev/ttyUSB*",
+        "/dev/ttyACM*",
+    )
+    candidates = []
+    for pattern in candidate_patterns:
+        candidates.extend(sorted(glob.glob(pattern)))
+
+    if candidates:
+        selected_port = candidates[0]
+        logger.info(f"serial_port:=auto selected {selected_port}")
+        return selected_port
+
+    fallback_port = "/dev/ttyUSB0"
+    if use_manipulator_hardware:
+        logger.warning(
+            f"serial_port:=auto found no serial device; falling back to {fallback_port}"
+        )
+    return fallback_port
+
+
+def _parse_bool_arg(name: str, value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in {"true", "1", "yes", "on"}:
+        return True
+    if normalized in {"false", "0", "no", "off"}:
+        return False
+    raise RuntimeError(f"{name} must be one of: true, false.")
+
+
+def _ancestor_pids(pid: int) -> set[int]:
+    protected = set()
+    current = int(pid)
+    while current > 1 and current not in protected:
+        protected.add(current)
+        try:
+            output = subprocess.check_output(
+                ["ps", "-o", "ppid=", "-p", str(current)],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+            current = int(output) if output else 0
+        except Exception:
+            break
+    return protected
+
+
+def _process_rows() -> list[tuple[int, str]]:
+    try:
+        output = subprocess.check_output(
+            ["ps", "-eo", "pid=,args="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        return []
+
+    rows = []
+    for line in output.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        try:
+            rows.append((int(parts[0]), parts[1]))
+        except ValueError:
+            continue
+    return rows
+
+
+def _cleanup_stale_processes(patterns: list[str]) -> None:
+    protected = _ancestor_pids(os.getpid())
+    compiled = [re.compile(pattern) for pattern in patterns]
+
+    stale_pids = set()
+    for pid, command in _process_rows():
+        if pid in protected:
+            continue
+        if any(pattern.search(command) for pattern in compiled):
+            stale_pids.add(pid)
+
+    if not stale_pids:
+        logger.info("[launch cleanup] no stale UVMS simulator processes found")
+        return
+
+    logger.info(
+        f"[launch cleanup] terminating {len(stale_pids)} stale UVMS simulator processes"
+    )
+    for pid in sorted(stale_pids):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            logger.warning(f"[launch cleanup] no permission to terminate pid {pid}")
+
+    time.sleep(1.0)
+    for pid in sorted(stale_pids):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            logger.warning(f"[launch cleanup] no permission to kill pid {pid}")
+
+
+def _simulated_camera_pipeline() -> str:
+    return (
+        "videotestsrc is-live=true pattern=black "
+        "! video/x-raw,width=640,height=480,framerate=30/1 "
+        "! videoconvert ! video/x-raw,format=(string)BGR "
+        "! appsink name=camera_sink emit-signals=true sync=false async=false max-buffers=1 drop=true"
+    )
+
+
+def _camera_topic_base(robot_prefix: str) -> str:
+    return f"/{robot_prefix.rstrip('_')}/camera"
+
+
+def generate_launch_description():
+    # Declare arguments
+    declared_arguments = []
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "prefix",
+            default_value='alpha',
+            description="Prefix of the joint names, useful for multi-robot setup.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "serial_port",
+            default_value="auto",
+            description="Manipulator hardware serial port, or auto to use the first available serial device.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "state_update_frequency",
+            default_value="200",
+            description="The frequency (Hz) at which the driver updates the state of the robot.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "use_manipulator_hardware",
+            default_value="false",
+            description="Start simulation with a real manipulator hardware in the loop",
+        )
+    )
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "use_vehicle_hardware",
+            default_value="false",
+            description="Start simulation with a real vehicle hardware in the loop",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "use_dvl",
+            default_value="false",
+            description="Connect to the real DVL driver when using vehicle hardware.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "dvl_host",
+            default_value="192.168.2.95",
+            description="DVL TCP host used when use_dvl is true.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "dvl_port",
+            default_value="16171",
+            description="DVL TCP port used when use_dvl is true.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "launch_camera",
+            default_value="true",
+            description="Start camera nodes. Use true, false, or auto. auto follows real vehicle hardware or simulated camera mode.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "camera_source",
+            default_value="auto",
+            description="Selected /alpha camera source: auto, sim, or real. auto uses sim for simulated vehicles and real for real vehicles or custom camera_pipeline.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "world_frame",
+            default_value="world",
+            description="Global planning, visualization, and simulated camera reference frame.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "camera_pipeline",
+            default_value="",
+            description="Optional custom GStreamer pipeline. Must end with appsink name=camera_sink.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_camera_width",
+            default_value="480",
+            description="Rendered simulated camera image width.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_camera_height",
+            default_value="360",
+            description="Rendered simulated camera image height.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_camera_rate",
+            default_value="5.0",
+            description="Rendered simulated camera frame rate in Hz.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_camera_renderer_backend",
+            default_value="pyvista",
+            description="Sim camera renderer backend: pyvista or open3d.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_camera_max_mesh_triangles",
+            default_value="12000",
+            description="Per-visual triangle cap for simulated camera rendering. Lower is faster.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_camera_render_all_cameras",
+            default_value="true",
+            description="Render every simulated camera each frame. Set false to render only the selected feed.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_camera_underwater_effect",
+            default_value="true",
+            description="Apply underwater tint/haze post-processing to the simulated camera image.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_camera_underwater_haze",
+            default_value="0.35",
+            description="Underwater haze strength from 0.0 to 1.0 when sim_camera_underwater_effect is true.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_camera_underwater_tint",
+            default_value="0.55",
+            description="Underwater blue/green tint strength from 0.0 to 1.0 when sim_camera_underwater_effect is true.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_camera_underwater_blur",
+            default_value="0.0",
+            description="Underwater blur strength from 0.0 to 4.0 when sim_camera_underwater_effect is true.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_camera_underwater_noise",
+            default_value="0.0",
+            description="Underwater image noise standard deviation from 0.0 to 0.2 when sim_camera_underwater_effect is true.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_camera_underwater_vignette",
+            default_value="0.0",
+            description="Underwater edge darkening strength from 0.0 to 1.0 when sim_camera_underwater_effect is true.",
+        )
+    )
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "task",
+            default_value="interactive",
+            description="Start simulation with a task",
+        )
+    )
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "sim_robot_count",
+            default_value="1",
+            description="Spawn with n numbers of robot agents",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "same_initial_conditions",
+            default_value="false",
+            description="Start all simulated UVMS instances with the same initial pose/orientation.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "gui",
+            default_value="true",
+            description="Global GUI switch. Set false to disable RViz, RViz overlays, and PlotJuggler.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "launch_rviz",
+            default_value="true",
+            description="Start RViz2 automatically with this launch file.",
+        )
+    )
+
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "record_data",
+            default_value="false",
+            description="record robot data",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "cleanup_stale_nodes",
+            default_value="true",
+            description="Kill stale UVMS simulator processes from previous launches before starting.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "mode_enabled",
+            default_value="true",
+            description="Start the task-specific simlab control node.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "use_mocap",
+            default_value="false",
+            description="Start the OptiTrack bridge and mocap publisher.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "launch_plotjuggler",
+            default_value="true",
+            description="Start PlotJuggler.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "plotjuggler_buffer_size",
+            default_value="10",
+            description="PlotJuggler streaming buffer length in seconds. PlotJuggler enforces a minimum of 10.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "launch_overlay_text",
+            default_value="true",
+            description="Start the RViz overlay text bridge.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "launch_collision_contact",
+            default_value="false",
+            description="Start collision and clearance visualization.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "interactive_fcl_update_rate",
+            default_value="10.0",
+            description="Interactive controller FCL update rate in Hz. Set 0 to disable periodic FCL updates.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "launch_voxelviz",
+            default_value="false",
+            description="Start voxelized environment visualization. Off by default; enable for RViz voxel debugging.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "launch_env_obstacles",
+            default_value="true",
+            description="Start environment obstacle publishing.",
+        )
+    )
+    declared_arguments.append(
+        DeclareLaunchArgument(
+            "launch_planner_action_server",
+            default_value="false",
+            description="Start the planner action server even without the interactive controller.",
+        )
+    )
+
+    return LaunchDescription(declared_arguments + [OpaqueFunction(function=launch_setup)])
+
+def launch_setup(context, *args, **kwargs):
+
+    # Resolve LaunchConfigurations
+    prefix = LaunchConfiguration("prefix").perform(context)
+    use_manipulator_hardware = LaunchConfiguration("use_manipulator_hardware").perform(context)
+    use_vehicle_hardware = LaunchConfiguration("use_vehicle_hardware").perform(context)
+    use_dvl = LaunchConfiguration("use_dvl").perform(context)
+    dvl_host = LaunchConfiguration("dvl_host").perform(context)
+    dvl_port = LaunchConfiguration("dvl_port").perform(context)
+    launch_camera = LaunchConfiguration("launch_camera").perform(context)
+    camera_source = LaunchConfiguration("camera_source").perform(context)
+    world_frame = LaunchConfiguration("world_frame").perform(context)
+    camera_pipeline = LaunchConfiguration("camera_pipeline").perform(context)
+    sim_camera_width = LaunchConfiguration("sim_camera_width").perform(context)
+    sim_camera_height = LaunchConfiguration("sim_camera_height").perform(context)
+    sim_camera_rate = LaunchConfiguration("sim_camera_rate").perform(context)
+    sim_camera_max_mesh_triangles = LaunchConfiguration("sim_camera_max_mesh_triangles").perform(context)
+    sim_camera_render_all_cameras = LaunchConfiguration("sim_camera_render_all_cameras").perform(context)
+    sim_camera_underwater_effect = LaunchConfiguration("sim_camera_underwater_effect").perform(context)
+    sim_camera_underwater_haze = LaunchConfiguration("sim_camera_underwater_haze").perform(context)
+    sim_camera_underwater_tint = LaunchConfiguration("sim_camera_underwater_tint").perform(context)
+    sim_camera_underwater_blur = LaunchConfiguration("sim_camera_underwater_blur").perform(context)
+    sim_camera_underwater_noise = LaunchConfiguration("sim_camera_underwater_noise").perform(context)
+    sim_camera_underwater_vignette = LaunchConfiguration("sim_camera_underwater_vignette").perform(context)
+    sim_camera_renderer_backend = LaunchConfiguration("sim_camera_renderer_backend").perform(context).strip().lower()
+    if sim_camera_renderer_backend not in {"pyvista", "open3d"}:
+        raise RuntimeError("sim_camera_renderer_backend must be one of: pyvista, open3d.")
+    resolved_sim_camera_renderer_backend = sim_camera_renderer_backend
+    logger.info(f"sim camera renderer backend resolved to {resolved_sim_camera_renderer_backend}")
+    task = LaunchConfiguration("task").perform(context)
+    serial_port = LaunchConfiguration("serial_port").perform(context)
+    state_update_frequency = LaunchConfiguration("state_update_frequency").perform(context)
+    gui = LaunchConfiguration("gui").perform(context)
+    launch_rviz = LaunchConfiguration("launch_rviz").perform(context)
+    sim_robot_count = LaunchConfiguration("sim_robot_count").perform(context)
+    same_initial_conditions = LaunchConfiguration("same_initial_conditions").perform(context)
+    record_data = LaunchConfiguration("record_data").perform(context)
+    record_data_bool = IfCondition(record_data).evaluate(context)
+    cleanup_stale_nodes = LaunchConfiguration("cleanup_stale_nodes").perform(context)
+    mode_enabled = LaunchConfiguration("mode_enabled").perform(context)
+    use_mocap = LaunchConfiguration("use_mocap").perform(context)
+    launch_plotjuggler = LaunchConfiguration("launch_plotjuggler").perform(context)
+    plotjuggler_buffer_size = LaunchConfiguration("plotjuggler_buffer_size").perform(context)
+    launch_overlay_text = LaunchConfiguration("launch_overlay_text").perform(context)
+    gui_bool = _parse_bool_arg("gui", gui)
+    launch_rviz_bool = gui_bool and _parse_bool_arg("launch_rviz", launch_rviz)
+    launch_rviz_text = "true" if launch_rviz_bool else "false"
+    launch_overlay_text_bool = launch_rviz_bool and _parse_bool_arg("launch_overlay_text", launch_overlay_text)
+    launch_overlay_text_text = "true" if launch_overlay_text_bool else "false"
+    launch_plotjuggler_bool = gui_bool and _parse_bool_arg("launch_plotjuggler", launch_plotjuggler)
+    launch_plotjuggler_text = "true" if launch_plotjuggler_bool else "false"
+    launch_collision_contact = LaunchConfiguration("launch_collision_contact").perform(context)
+    interactive_fcl_update_rate = LaunchConfiguration("interactive_fcl_update_rate").perform(context)
+    launch_voxelviz = LaunchConfiguration("launch_voxelviz").perform(context)
+    launch_env_obstacles = LaunchConfiguration("launch_env_obstacles").perform(context)
+    launch_planner_action_server = LaunchConfiguration("launch_planner_action_server").perform(context)
+    task = task.lower()
+    use_pwm = str(task in {'direct_thrusters'})
+    valid_tasks = {'interactive', 'manual', 'joint', 'direct_thrusters'}
+    use_manipulator_hardware_bool = IfCondition(use_manipulator_hardware).evaluate(context)
+    use_vehicle_hardware_bool = IfCondition(use_vehicle_hardware).evaluate(context)
+    serial_port = _resolve_serial_port(serial_port, use_manipulator_hardware_bool)
+
+    if task not in valid_tasks:
+        raise RuntimeError(
+            f"Unsupported task '{task}'. Expected one of: {', '.join(sorted(valid_tasks))}."
+        )
+
+    # Define the robot description command
+    robot_description_content = Command(
+        [
+            PathJoinSubstitution([FindExecutable(name="xacro")]),
+            " ",
+            PathJoinSubstitution(
+                [
+                    FindPackageShare("ros2_control_blue_reach_5"),
+                    "xacro",
+                    "robot_system_multi_interface.urdf.xacro",
+                ]
+            ),
+            " ",
+            "prefix:=",
+            prefix,
+            " ",
+            "serial_port:=",
+            serial_port,
+            " ",
+            "state_update_frequency:=",
+            state_update_frequency,
+            " ",
+            "use_manipulator_hardware:=",
+            use_manipulator_hardware,
+            " ",
+            "use_vehicle_hardware:=",
+            use_vehicle_hardware,
+            " ",
+            "record_data:=",
+            record_data,
+            " ",
+            "task:=",
+            task,
+            " ",
+            "sim_robot_count:=",
+            sim_robot_count,
+            " ",
+            "same_initial_conditions:=",
+            same_initial_conditions,
+            " ",
+            "world_frame:=",
+            world_frame,
+            " ",
+            "use_pwm:=",
+            use_pwm,
+            " ",
+            "use_dvl:=",
+            use_dvl,
+            " ",
+            "dvl_host:=",
+            dvl_host,
+            " ",
+            "dvl_port:=",
+            dvl_port,
+        ]
+    )
+
+    robot_description = {"robot_description": robot_description_content}
+    robot_controllers_read = PathJoinSubstitution(
+        [
+            FindPackageShare("ros2_control_blue_reach_5"),
+            "config",
+            "robot_multi_interface_forward_controllers.yaml",
+        ]
+    )
+    # resolve PathJoinSubstitution to a string
+    robot_controllers_read_file = str(robot_controllers_read.perform(context))
+    runtime_tag = f"{task}_{sim_robot_count}_{os.getpid()}"
+    robot_controllers_modified_file = _runtime_file_path(
+        f"robot_multi_interface_forward_controllers_{runtime_tag}.yaml"
+    )
+
+    use_mocap_bool = IfCondition(use_mocap).evaluate(context)
+    launch_planner_action_server_bool = IfCondition(launch_planner_action_server).evaluate(context)
+    robot_prefixes, robot_base_links, robot_ix, no_robots = modify_controller_config(use_vehicle_hardware_bool,
+                                                                                 use_manipulator_hardware_bool,
+                                                                                  robot_controllers_read_file,
+                                                                                    robot_controllers_modified_file,
+                                                                                      int(sim_robot_count))
+    has_real_robot = "robot_real_" in robot_prefixes
+    sim_camera_prefixes = [
+        prefix for prefix in robot_prefixes
+        if prefix != "robot_real_" or not use_vehicle_hardware_bool
+    ]
+    has_simulated_camera_source = bool(sim_camera_prefixes)
+    mixed_camera_prefixes = list(sim_camera_prefixes)
+    if use_vehicle_hardware_bool and has_real_robot:
+        mixed_camera_prefixes.append("robot_real_")
+    has_mixed_camera_sources = has_simulated_camera_source and use_vehicle_hardware_bool and has_real_robot
+    camera_pipeline = camera_pipeline.strip()
+    camera_source = camera_source.strip().lower()
+    if camera_source not in {"auto", "sim", "real"}:
+        raise RuntimeError("camera_source must be one of: auto, sim, real.")
+
+    if camera_source == "auto":
+        if camera_pipeline:
+            resolved_camera_source = "mixed" if has_mixed_camera_sources else "real"
+        elif use_vehicle_hardware_bool:
+            resolved_camera_source = "mixed" if has_mixed_camera_sources else "real"
+        elif has_simulated_camera_source:
+            resolved_camera_source = "sim"
+        else:
+            resolved_camera_source = "none"
+    else:
+        resolved_camera_source = camera_source
+
+    selected_camera_is_sim = resolved_camera_source == "sim"
+    selected_camera_is_mixed = resolved_camera_source == "mixed"
+    launch_camera_normalized = launch_camera.strip().lower()
+    if launch_camera_normalized == "auto":
+        launch_camera_bool = resolved_camera_source in {"sim", "real", "mixed"}
+    elif launch_camera_normalized in {"true", "1", "yes", "on"}:
+        launch_camera_bool = True
+    elif launch_camera_normalized in {"false", "0", "no", "off"}:
+        launch_camera_bool = False
+    else:
+        raise RuntimeError("launch_camera must be one of: auto, true, false.")
+
+    if launch_camera_bool and resolved_camera_source == "none":
+        logger.warning(
+            "camera_source:=auto found no simulated robot, real robot, or custom camera_pipeline; "
+            "camera launch disabled."
+        )
+        launch_camera_bool = False
+
+    if not camera_pipeline and selected_camera_is_sim:
+        camera_pipeline = _simulated_camera_pipeline()
+
+    is_hardware_uvms = use_manipulator_hardware_bool and use_vehicle_hardware_bool
+
+    if launch_camera_bool and selected_camera_is_sim and not has_simulated_camera_source:
+        raise RuntimeError("camera_source:=sim requires at least one simulated vehicle camera source.")
+    logger.info(
+        f"camera_source resolved to {resolved_camera_source}; "
+        f"launch_camera={launch_camera_bool}"
+    )
+    rviz_config_read = PathJoinSubstitution(
+        [
+            FindPackageShare("ros2_control_blue_reach_5"),
+            "rviz",
+            "rviz.rviz",
+        ]
+    )
+    # resolve PathJoinSubstitution to a string
+    rviz_config_read_file = str(rviz_config_read.perform(context))
+    rviz_config_modified_file = _runtime_file_path(f"rviz_{runtime_tag}.rviz")
+    
+    rviz_file_configure(
+        use_vehicle_hardware_bool,
+        use_manipulator_hardware_bool,
+        robot_prefixes,
+        robot_base_links,
+        robot_ix,
+        rviz_config_read_file,
+        rviz_config_modified_file,
+        task,
+        launch_camera=launch_camera_bool,
+        world_frame=world_frame,
+    )
+
+    reset_coordinator_proc = ExecuteProcess(
+        cmd=[
+            "python3",
+            "-m",
+            "bringup.sim_reset_coordinator",
+            "--robots-prefix",
+            ",".join(robot_prefixes),
+        ],
+        output="screen",
+    )
+
+    world_state_description_content = Command(
+        [
+            PathJoinSubstitution([FindExecutable(name="xacro")]),
+            " ",
+            PathJoinSubstitution(
+                [
+                    FindPackageShare("ros2_control_blue_reach_5"),
+                    "xacro",
+                    "robot_state_publisher_world.urdf.xacro",
+                ]
+            ),
+            " ",
+            "world_frame:=",
+            world_frame,
+        ]
+    )
+
+    robot_state_pub_nodes = [
+        Node(
+            package="robot_state_publisher",
+            executable="robot_state_publisher",
+            name=f"robot_state_publisher_{robot_prefix.rstrip('_')}",
+            output="both",
+            remappings=[
+                ("robot_description", f"{robot_prefix.rstrip('_')}/robot_description"),
+            ],
+            parameters=[{
+                "publish_robot_description": False,
+                "robot_description": Command(
+                    [
+                        PathJoinSubstitution([FindExecutable(name="xacro")]),
+                        " ",
+                        PathJoinSubstitution(
+                            [
+                                FindPackageShare("ros2_control_blue_reach_5"),
+                                "xacro",
+                                "robot_state_publisher_robot.urdf.xacro",
+                            ]
+                        ),
+                        " ",
+                        "prefix:=",
+                        robot_prefix,
+                    ]
+                )
+            }],
+        )
+        for robot_prefix in robot_prefixes
+    ]
+
+    # Nodes Definitions
+    world_state_pub_node = Node(
+        package="robot_state_publisher",
+        executable="robot_state_publisher",
+        name="robot_state_publisher_world",
+        output="both",
+        remappings=[
+            ("robot_description", "robot_state_publisher_world/robot_description"),
+        ],
+        parameters=[{
+            "publish_robot_description": False,
+            "robot_description": world_state_description_content,
+        }],
+    )
+
+    robot_description_pub_node = Node(
+        package="ros2_control_blue_reach_5",
+        executable="robot_description_publisher.py",
+        name="robot_description_publisher",
+        output="screen",
+        parameters=[robot_description],
+    )
+
+    rviz_node = Node(
+        package="rviz2",
+        executable="rviz2",
+        name="rviz2",
+        output="log",
+        arguments=["-d", rviz_config_modified_file],
+        condition=IfCondition(TextSubstitution(text=launch_rviz_text)),
+        additional_env={
+            "LD_PRELOAD": "/usr/lib/x86_64-linux-gnu/liboctomap.so"
+        },
+    )
+
+    overlay_text_node = Node(
+        package='rviz_2d_overlay_plugins',
+        executable='string_to_overlay_text',
+        name='string_to_overlay_text_1',
+        output='screen',
+        parameters=[
+            {"string_topic": "chatter"},
+            {"fg_color": "b"}, # colors can be: r,g,b,w,k,p,y (red,green,blue,white,black,pink,yellow)
+        ],
+        condition=IfCondition(TextSubstitution(text=launch_overlay_text_text)),
+    )
+
+    control_node = Node(
+        package="controller_manager",
+        executable="ros2_control_node",
+        parameters=[robot_controllers_modified_file, robot_description],
+        arguments=['--ros-args', '--log-level', 'controller_manager:=ERROR'],
+        output="both",
+    )
+
+    # Joint State Broadcaster Spawner
+    joint_state_broadcaster_spawner = Node(
+        package="controller_manager",
+        executable="spawner",
+        arguments=["joint_state_broadcaster", "--controller-manager", "/controller_manager"],
+    )
+
+    # Spawner Nodes
+    fts_spawner_nodes = []
+    thruster_pwm_spawner_nodes = []
+    vehicle_effort_spawner_nodes = []
+    manip_effort_spawner_nodes = []
+
+    # Spawn fts and controllers
+    for k, robot_i in enumerate(robot_ix):
+        robot_fts_spawner_nodes, thruster_pwm_ctrl_spawner, vehicle_effort_ctrl_spawner, manip_effort_ctrl_spawner = controller_spawner_nodes(robot_i, robot_prefixes[k])
+        fts_spawner_nodes.extend(robot_fts_spawner_nodes)
+        thruster_pwm_spawner_nodes.append(thruster_pwm_ctrl_spawner)
+        vehicle_effort_spawner_nodes.append(vehicle_effort_ctrl_spawner)
+        manip_effort_spawner_nodes.append(manip_effort_ctrl_spawner)
+
+    # Define other nodes if needed
+    run_plotjuggler = ExecuteProcess(
+        cmd=['/snap/bin/plotjuggler', '--buffer_size', plotjuggler_buffer_size],
+        output='screen',
+        condition=IfCondition(TextSubstitution(text=launch_plotjuggler_text)),
+    )
+
+    # start task selected
+    mode = OpaqueFunction(function=lambda context: [])
+    mode_params = {
+        'robots_prefix': robot_prefixes,
+        'no_robot': len(robot_prefixes),
+        'no_efforts': 11,
+        "use_vehicle_hardware": use_vehicle_hardware_bool,
+        "camera_source": resolved_camera_source,
+        "interactive_fcl_update_rate": float(interactive_fcl_update_rate),
+        "world_frame": world_frame,
+        "robot_description": robot_description_content
+    }
+
+    try:
+        FindPackageShare("simlab").find("simlab")
+    except Exception as e:
+        raise RuntimeError(
+            "uvms simlab package not found. If you intend to run the coverage example, interactive marker mode, or manual control via PS4 joystick, please install uvms_simlab from https://github.com/edxmorgan/uvms_simlab"
+        ) from e
+
+    vehicle_thruster_pwm_ctrl = [n.controller_name for n in thruster_pwm_spawner_nodes]
+    vehicle_effort_ctrl = [n.controller_name for n in vehicle_effort_spawner_nodes]
+    manipulator_effort_ctrl = [n.controller_name for n in manip_effort_spawner_nodes]
+
+    task_map = {
+        'interactive': ('interactive_controller', [*manipulator_effort_ctrl, *vehicle_effort_ctrl]),
+        'manual': ('joystick_controller', [*manipulator_effort_ctrl, *vehicle_effort_ctrl]),
+        'joint': ('joint_controller', [*manipulator_effort_ctrl, *vehicle_effort_ctrl]),
+        'direct_thrusters': ('direct_thruster_controller', [*manipulator_effort_ctrl, *vehicle_thruster_pwm_ctrl]),
+    }
+
+    exec_name, start_ctrls = task_map[task]
+    mode = Node(
+        package='simlab',
+        executable=exec_name,
+        name=exec_name,
+        parameters=[mode_params],
+        condition=IfCondition(mode_enabled),
+    )
+
+    switch_cmd = [
+        "ros2", "control", "switch_controllers",
+        "-c", "/controller_manager",
+        "--strict",
+        "--activate", *start_ctrls,
+    ]
+
+    switch_proc = ExecuteProcess(
+        cmd=switch_cmd,
+        output="screen",
+        shell=False,
+    )
+    bag_recorder_node = Node(
+        package='simlab',
+        executable="bag_recorder_node",
+        name="bag_recorder_node",
+        parameters=[
+            mode_params,
+            {"autostart_recording": record_data_bool},
+            {"bag_base_dir": "~/optimal_controls/ros2_ws/recordings/mcap"},
+        ],
+    )
+
+    if selected_camera_is_mixed and mixed_camera_prefixes:
+        camera_prefix = "robot_real_" if "robot_real_" in mixed_camera_prefixes else mixed_camera_prefixes[0]
+    elif selected_camera_is_sim and sim_camera_prefixes:
+        camera_prefix = sim_camera_prefixes[0]
+    elif resolved_camera_source == "real" and has_real_robot:
+        camera_prefix = "robot_real_"
+    else:
+        camera_prefix = next(
+            (prefix for prefix in robot_prefixes if prefix != "robot_real_"),
+            robot_prefixes[0] if robot_prefixes else "",
+        )
+    selected_camera_params = {
+        "image_topic": f"{_camera_topic_base(camera_prefix)}/image_raw" if selected_camera_is_mixed else "/alpha/image_raw",
+        "camera_info_topic": f"{_camera_topic_base(camera_prefix)}/camera_info" if selected_camera_is_mixed else "/alpha/camera_info",
+        "frame_id": f"{camera_prefix}camera_link",
+        **({"pipeline": camera_pipeline} if camera_pipeline else {}),
+    }
+    if camera_prefix == "robot_real_" and not selected_camera_is_mixed:
+        camera_topic_base = _camera_topic_base(camera_prefix)
+        selected_camera_params.update({
+            "mirror_image_topic": f"{camera_topic_base}/image_raw",
+            "mirror_camera_info_topic": f"{camera_topic_base}/camera_info",
+        })
+
+    selected_camera_node = None
+    if not selected_camera_is_sim:
+        selected_camera_node = Node(
+            package="ros2_control_blue_reach_5",
+            executable="gstreamer_camera_node",
+            name="gstreamer_camera_node",
+            output="screen",
+            parameters=[selected_camera_params],
+        )
+    sim_camera_renderer_node = Node(
+        package="ros2_control_blue_reach_5",
+        executable="sim_camera_renderer_node",
+        name="sim_camera_renderer_node",
+        output="screen",
+        parameters=[{
+            "robots_prefix": robot_prefixes,
+            "camera_prefixes": mixed_camera_prefixes if selected_camera_is_mixed else sim_camera_prefixes,
+            "render_prefixes": sim_camera_prefixes,
+            "robot_description": robot_description_content,
+            "world_frame": world_frame,
+            "width": int(sim_camera_width),
+            "height": int(sim_camera_height),
+            "render_rate": float(sim_camera_rate),
+            "renderer_backend": resolved_sim_camera_renderer_backend,
+            "sim_camera_max_mesh_triangles": int(sim_camera_max_mesh_triangles),
+            "sim_camera_render_all_cameras": _parse_bool_arg("sim_camera_render_all_cameras", sim_camera_render_all_cameras),
+            "sim_camera_underwater_effect": _parse_bool_arg("sim_camera_underwater_effect", sim_camera_underwater_effect),
+            "sim_camera_underwater_haze": float(sim_camera_underwater_haze),
+            "sim_camera_underwater_tint": float(sim_camera_underwater_tint),
+            "sim_camera_underwater_blur": float(sim_camera_underwater_blur),
+            "sim_camera_underwater_noise": float(sim_camera_underwater_noise),
+            "sim_camera_underwater_vignette": float(sim_camera_underwater_vignette),
+            "selected_prefix": mixed_camera_prefixes[0] if selected_camera_is_mixed and mixed_camera_prefixes else (sim_camera_prefixes[0] if sim_camera_prefixes else ""),
+            "publish_selected_output": selected_camera_is_sim or selected_camera_is_mixed,
+        }],
+    )
+
+    dynamic_obstacle_sim_node = Node(
+        package="ros2_control_blue_reach_5",
+        executable="dynamic_obstacle_sim_node",
+        name="dynamic_obstacle_sim_node",
+        output="screen",
+        parameters=[{
+            "world_frame": world_frame,
+            "robot_base_frames": robot_base_links,
+        }],
+    )
+
+    optitrack_proc = ExecuteProcess(
+        cmd=['ros2', 'launch', 'mocap4r2_optitrack_driver', 'optitrack2.launch.py'],
+        output='screen',
+        shell=False,
+    )
+
+    # optitrack_proc = Node(
+    #     package='simlab',
+    #     executable="motive_publisher",
+    #     name="motive_publisher",
+    #     parameters=[mode_params],
+    # )
+
+
+    mocap_node = Node(
+        package='simlab',
+        executable="mocap_publisher",
+        name="mocap_publisher",
+    )
+
+    mocap_after_optitrack = RegisterEventHandler(
+        OnProcessStart(target_action=optitrack_proc, on_start=[mocap_node])
+    )
+
+    mesh_collision_node = Node(
+        package="simlab",
+        executable="collision_contact_node",
+        name="collision_contact_node",
+        output="screen",
+        parameters=[{
+            "robot_description": robot_description_content,
+            "world_frame": world_frame,
+        }],
+        condition=IfCondition(launch_collision_contact),
+    )
+
+    voxelviz_node = Node(
+        package="simlab",
+        executable="voxelviz_node",
+        name="voxelviz_node",
+        output="screen",
+        parameters=[{
+            "robot_description": robot_description_content,
+        }],
+        condition=IfCondition(launch_voxelviz),
+    )
+
+    env_obstacles_node = Node(
+        package="simlab",
+        executable="env_obstacles_node",
+        name="env_obstacles_node",
+        output="screen",
+        parameters=[{
+            "robot_description": robot_description_content,
+        }],
+        condition=IfCondition(launch_env_obstacles),
+    )
+
+    planner_action_server_node = None
+    if task == "interactive" or launch_planner_action_server_bool:
+        planner_action_server_node = Node(
+            package="simlab",
+            executable="planner_action_server_node",
+            name="planner_action_server_node",
+            output="screen",
+            parameters=[{
+                "robot_description": robot_description_content,
+                "world_frame": world_frame,
+            }],
+        )
+
+    # 1) Collect all spawners in the exact order you want them to complete
+    all_spawners = [
+        *fts_spawner_nodes,
+        *thruster_pwm_spawner_nodes,
+        *vehicle_effort_spawner_nodes,
+        *manip_effort_spawner_nodes,
+    ]
+
+    if not all_spawners:
+        raise RuntimeError("No spawners were created")
+
+    # 2) Chain them, so spawner[i+1] starts only after spawner[i] exits
+    chain_handlers = []
+    for prev, nxt in zip(all_spawners[:-1], all_spawners[1:]):
+        chain_handlers.append(
+            RegisterEventHandler(
+                OnProcessExit(target_action=prev, on_exit=[nxt])
+            )
+        )
+
+    # 3) When the final spawner exits, run the switch
+    switch_after_all = RegisterEventHandler(
+        OnProcessExit(target_action=all_spawners[-1], on_exit=[switch_proc])
+    )
+
+    # 4) After the switch
+    # 4a) start RViz if requested
+    rviz_after_switch = RegisterEventHandler(
+        OnProcessExit(target_action=switch_proc, on_exit=[rviz_node, overlay_text_node])
+    )
+    simulator_actions = [
+        reset_coordinator_proc,
+        joint_state_broadcaster_spawner,
+        robot_description_pub_node,
+        control_node,
+        mode,
+        run_plotjuggler,
+        world_state_pub_node,
+        *robot_state_pub_nodes,
+        all_spawners[0],
+        *chain_handlers,
+        switch_after_all,
+        rviz_after_switch,
+        mesh_collision_node,
+        voxelviz_node,
+        env_obstacles_node,
+        dynamic_obstacle_sim_node,
+        bag_recorder_node,
+    ]
+
+    if launch_camera_bool:
+        if selected_camera_node is not None:
+            simulator_actions.append(selected_camera_node)
+        if has_simulated_camera_source:
+            simulator_actions.append(sim_camera_renderer_node)
+
+    if use_mocap_bool:
+        simulator_actions.extend([
+            optitrack_proc,
+            mocap_after_optitrack,
+        ])
+
+    if planner_action_server_node is not None:
+        simulator_actions.append(planner_action_server_node)
+
+
+    # if is_hardware_uvms:
+    #     simulator_actions.append(clp_after_switch)
+
+    # Define simulator_agent
+    simulator_agents = GroupAction(
+        actions=simulator_actions,)
+
+    # Launch nodes
+    cleanup_stale_nodes_bool = _parse_bool_arg("cleanup_stale_nodes", cleanup_stale_nodes)
+    if cleanup_stale_nodes_bool:
+        stale_process_patterns = [
+            "[p]ython3 -m bringup.sim_reset_coordinator",
+            "[/]ros2_control_blue_reach_5[/]robot_description_publisher.py",
+            "[/]robot_state_publisher[/]robot_state_publisher",
+            "[/]simlab[/]interactive_controller",
+            "[/]simlab[/]bag_recorder_node",
+            "[/]simlab[/]planner_action_server_node",
+            "[/]simlab[/]collision_contact_node",
+            "[/]simlab[/]voxelviz_node",
+            "[/]simlab[/]env_obstacles_node",
+            "[/]ros2_control_blue_reach_5[/]dynamic_obstacle_sim_node",
+            "[/]ros2_control_blue_reach_5[/]sim_camera_renderer_node",
+            "[/]ros2_control_blue_reach_5[/]gstreamer_camera_node",
+            "[/]string_to_overlay_text",
+            "[/]rviz2[/]rviz2",
+            "[/]snap/bin/plotjuggler",
+            "[/]controller_manager[/]ros2_control_node",
+            "[/]tf2_ros[/]tf2_echo",
+            "[/]bin[/]ros2 run tf2_ros tf2_echo",
+        ]
+        _cleanup_stale_processes(stale_process_patterns)
+        nodes = [
+            simulator_agents
+        ]
+    else:
+        nodes = [
+            simulator_agents
+        ]
+    
+    return nodes

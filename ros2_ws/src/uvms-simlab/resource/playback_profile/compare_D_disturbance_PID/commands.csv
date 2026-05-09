@@ -1,0 +1,3 @@
+time_sec,target_ned_x,target_ned_y,target_ned_z,target_ned_roll,target_ned_pitch,target_ned_yaw,target_body_u,target_body_v,target_body_w,target_body_p,target_body_q,target_body_r,target_body_du,target_body_dv,target_body_dw,target_body_dp,target_body_dq,target_body_dr,arm_ref_axis_e,arm_ref_axis_d,arm_ref_axis_c,arm_ref_axis_b,arm_ref_axis_a,arm_dref_axis_e,arm_dref_axis_d,arm_dref_axis_c,arm_dref_axis_b,arm_dref_axis_a,arm_ddref_axis_e,arm_ddref_axis_d,arm_ddref_axis_c,arm_ddref_axis_b,arm_ddref_axis_a
+0.0,1.0,0.0,2.0,0.0,0.0,0.0,0,0,0,0,0,0,0,0,0,0,0,0,3.1,0.7,0.4,2.1,0.0,0,0,0,0,0,0,0,0,0,0
+12.0,1.0,0.0,2.0,0.0,0.0,0.0,0,0,0,0,0,0,0,0,0,0,0,0,3.1,0.7,0.4,2.1,0.0,0,0,0,0,0,0,0,0,0,0
