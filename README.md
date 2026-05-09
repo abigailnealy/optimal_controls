@@ -1,6 +1,6 @@
 # Nonlinear MPC for the BlueROV2 Heavy
 
-ME 7953 — Optimal Control, Spring 2026 — Course Project
+ME 7953 - Optimal Control, Spring 2026 - Course Project
 Abigail Nealy, Louisiana State University
 
 A nonlinear model predictive controller (NMPC) for the 6-DOF BlueROV2
